@@ -29,7 +29,8 @@ const {
   clearDomainCookies,
   ensureCdpBrowser,
   scanWebpage,
-  sniffMediaStream
+  sniffMediaStream,
+  scrapePageAllMedia
 } = require('./scraperService');
 
 const app = express();
@@ -1565,6 +1566,217 @@ async function runScrapeJob(job) {
   }
 }
 
+function isWebpBuffer(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 12 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP';
+}
+
+function convertImageToJpeg(srcPath, dstPath) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('ffmpeg', ['-y', '-i', srcPath, '-q:v', '2', dstPath], { windowsHide: true });
+    let err = '';
+    proc.stderr.on('data', d => err += d.toString());
+    proc.on('close', (code) => {
+      if (code === 0 && fs.existsSync(dstPath) && fs.statSync(dstPath).size > 0) {
+        resolve();
+      } else {
+        reject(new Error(err.trim().split('\n').pop() || `ffmpeg image convert failed (${code})`));
+      }
+    });
+    proc.on('error', reject);
+  });
+}
+
+async function runPageMediaJob(job) {
+  const {
+    pageUrl,
+    downloadImages = true,
+    downloadVideos = true,
+    convertWebpToJpeg = true
+  } = job.data;
+  const id = job.id;
+  const j = jobs.get(id);
+
+  const controller = new AbortController();
+  activeScrapeAborts.set(id, controller);
+
+  const updateJob = (patch) => {
+    if (!j) return;
+    Object.assign(j, patch);
+    broadcast({ type: 'progress', id, ...j });
+  };
+
+  try {
+    updateJob({
+      status: 'downloading',
+      stage: 'scraping',
+      progress: 5,
+      log: 'Opening page in browser & auto-scrolling...'
+    });
+
+    return await scrapePageAllMedia({
+      url: pageUrl,
+      cookiesFilePath: COOKIES,
+      abortSignal: controller.signal,
+      onStatus: (msg) => {
+        updateJob({ status: 'downloading', stage: 'scraping', log: msg });
+      },
+      processMedia: async ({ pageTitle, images, videos, cookieHeader, userAgent, fetchInTab }) => {
+        const cleanTitle = sanitizeFileName(pageTitle) || `Page_${extractOutputIdFromUrl(pageUrl) || Date.now()}`;
+        const targetFolder = path.join(DOWNLOAD_DIR, cleanTitle);
+        if (!fs.existsSync(targetFolder)) {
+          fs.mkdirSync(targetFolder, { recursive: true });
+        }
+
+        const imgsToDownload = downloadImages ? images : [];
+        const vidsToDownload = downloadVideos ? videos : [];
+        const totalItems = imgsToDownload.length + vidsToDownload.length;
+
+        if (totalItems === 0) {
+          throw new Error('No downloadable images or videos were found on this page after scrolling.');
+        }
+
+        updateJob({
+          title: cleanTitle,
+          progress: 10,
+          log: `Found ${imgsToDownload.length} image(s) and ${vidsToDownload.length} video(s). Saving to ${cleanTitle}/...`
+        });
+
+        let savedCount = 0;
+        let failedCount = 0;
+        let convertedCount = 0;
+
+        // Download images with 4x concurrency
+        const padLen = Math.max(3, String(imgsToDownload.length).length);
+        let nextIdx = 0;
+
+        const downloadOneImage = async (imgUrl, index) => {
+          if (controller.signal.aborted) throw new Error('Cancelled by user');
+          const numPrefix = String(index + 1).padStart(padLen, '0');
+          let buf = null;
+          let contentType = '';
+
+          try {
+            const headers = {
+              'User-Agent': userAgent,
+              'Referer': pageUrl
+            };
+            if (cookieHeader) headers['Cookie'] = cookieHeader;
+            const res = await fetch(imgUrl, { headers, signal: controller.signal });
+            if (res.ok) {
+              contentType = (res.headers.get('content-type') || '').toLowerCase();
+              buf = Buffer.from(await res.arrayBuffer());
+            }
+          } catch (_) {}
+
+          if (!buf || buf.length < 100) {
+            // Fallback to fetching bytes inside the authenticated CDP browser tab
+            const tabRes = await fetchInTab(imgUrl);
+            contentType = (tabRes.ct || '').toLowerCase();
+            buf = Buffer.from(tabRes.b64, 'base64');
+          }
+
+          if (!buf || buf.length === 0) {
+            throw new Error('Empty image payload');
+          }
+
+          const urlLower = imgUrl.split('?')[0].toLowerCase();
+          const isWebp = isWebpBuffer(buf) || contentType.includes('webp') || urlLower.endsWith('.webp');
+
+          if (isWebp && convertWebpToJpeg) {
+            const tmpWebp = path.join(targetFolder, `${numPrefix}.tmp.webp`);
+            const outJpg = path.join(targetFolder, `${numPrefix}.jpg`);
+            fs.writeFileSync(tmpWebp, buf);
+            try {
+              await convertImageToJpeg(tmpWebp, outJpg);
+              convertedCount++;
+            } finally {
+              try { if (fs.existsSync(tmpWebp)) fs.unlinkSync(tmpWebp); } catch (_) {}
+            }
+          } else {
+            let ext = '.jpg';
+            if (isWebp) ext = '.webp';
+            else if (contentType.includes('png') || urlLower.endsWith('.png')) ext = '.png';
+            else if (contentType.includes('gif') || urlLower.endsWith('.gif')) ext = '.gif';
+            else if (contentType.includes('avif') || urlLower.endsWith('.avif')) ext = '.avif';
+            fs.writeFileSync(path.join(targetFolder, `${numPrefix}${ext}`), buf);
+          }
+        };
+
+        const workers = Array.from({ length: Math.min(4, imgsToDownload.length) }, async () => {
+          while (nextIdx < imgsToDownload.length) {
+            if (controller.signal.aborted) break;
+            const cur = nextIdx++;
+            try {
+              await downloadOneImage(imgsToDownload[cur], cur);
+              savedCount++;
+            } catch (_) {
+              failedCount++;
+            }
+            const pct = 10 + Math.round(((savedCount + failedCount) / totalItems) * 85);
+            updateJob({
+              progress: Math.min(pct, 95),
+              log: `Images: ${savedCount}/${imgsToDownload.length} saved${convertedCount ? ` (${convertedCount} WebP → JPG)` : ''}${failedCount ? ` • ${failedCount} failed` : ''}`
+            });
+          }
+        });
+        await Promise.all(workers);
+
+        // Download any discovered videos into the same subfolder
+        for (let v = 0; v < vidsToDownload.length; v++) {
+          if (controller.signal.aborted) throw new Error('Cancelled by user');
+          const vUrl = vidsToDownload[v];
+          updateJob({
+            log: `Downloading video ${v + 1}/${vidsToDownload.length}...`
+          });
+          try {
+            await new Promise((resVid, rejVid) => {
+              const outTpl = path.join(targetFolder, `video_${String(v + 1).padStart(2, '0')}.%(ext)s`);
+              const vArgs = [
+                '--no-playlist',
+                '--impersonate', 'chrome',
+                '--referer', pageUrl,
+                '-o', outTpl,
+                vUrl
+              ];
+              if (cookieHeader) vArgs.push('--add-header', `Cookie:${cookieHeader}`);
+              const vProc = spawn(YTDLP_EXE, vArgs, { windowsHide: true });
+              activeProcesses.set(id, vProc);
+              vProc.on('close', (code) => {
+                activeProcesses.delete(id);
+                if (code === 0) resVid();
+                else rejVid(new Error(`Video exit ${code}`));
+              });
+              vProc.on('error', (err) => {
+                activeProcesses.delete(id);
+                rejVid(err);
+              });
+            });
+            savedCount++;
+          } catch (_) {
+            failedCount++;
+          }
+        }
+
+        if (savedCount === 0) {
+          throw new Error('Failed to download any media items from this page.');
+        }
+
+        return {
+          title: cleanTitle,
+          progress: 100,
+          savedCount,
+          convertedCount,
+          folderName: cleanTitle
+        };
+      }
+    });
+  } finally {
+    activeScrapeAborts.delete(id);
+  }
+}
+
 function applyScrapeCompletedResult(j, result) {
   if (!j) return;
   j.status = 'done';
@@ -1575,6 +1787,8 @@ function applyScrapeCompletedResult(j, result) {
   if (result && result.skipped) {
     j.badge = 'Skipped (Already Downloaded)';
     j.log = `⏭ Skipped — already exists on disk: ${result.existingFile || 'Downloaded'}`;
+  } else if (result && result.folderName) {
+    j.log = `Saved ${result.savedCount} file(s)${result.convertedCount ? ` (${result.convertedCount} WebP → JPG)` : ''} to Downloads/yt-dlp/${result.folderName}/`;
   } else {
     j.log = 'Download complete. File saved to Downloads/yt-dlp/';
   }
@@ -1583,6 +1797,9 @@ function applyScrapeCompletedResult(j, result) {
 }
 
 const scrapeWorker = new Worker('scrapeQueue', async (job) => {
+  if (job.data && job.data.type === 'page_media') {
+    return await runPageMediaJob(job);
+  }
   return await runScrapeJob(job);
 }, {
   connection: redisOptions,
@@ -1976,6 +2193,119 @@ app.post('/download', async (req, res) => {
   }
 
   res.json({ started, jobs: createdJobs });
+});
+
+// ── Page Scraper (Image / Video) Auto-Scroll & WebP→JPEG Endpoint ────────────
+async function enqueuePageMediaJob({
+  pageUrl,
+  downloadImages = true,
+  downloadVideos = true,
+  convertWebpToJpeg = true,
+  queueIndex = 1,
+  queueTotal = 1,
+  redisOk = false
+}) {
+  const id = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const jobData = {
+    id,
+    type: 'page_media',
+    url: pageUrl,
+    status: 'queued',
+    stage: 'queued',
+    progress: 0,
+    title: pageUrl,
+    log: 'Queued for auto-scroll media scraping...',
+    error: '',
+    badge: 'Page Scraper (Image / Video)',
+    streamUrl: '',
+    queueIndex,
+    queueTotal,
+    downloadImages: Boolean(downloadImages),
+    downloadVideos: Boolean(downloadVideos),
+    convertWebpToJpeg: Boolean(convertWebpToJpeg)
+  };
+
+  jobs.set(id, jobData);
+  broadcast({ type: 'job', ...jobData });
+
+  const payload = {
+    type: 'page_media',
+    pageUrl,
+    downloadImages: Boolean(downloadImages),
+    downloadVideos: Boolean(downloadVideos),
+    convertWebpToJpeg: Boolean(convertWebpToJpeg)
+  };
+
+  let queuedInBull = false;
+  if (redisOk) {
+    try {
+      await Promise.race([
+        scrapeQueue.add('page_media', payload, { jobId: id }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('BullMQ timeout')), 1500))
+      ]);
+      queuedInBull = true;
+    } catch (_) {}
+  }
+
+  if (!queuedInBull) {
+    directScrapeChain = directScrapeChain.then(async () => {
+      const current = jobs.get(id);
+      if (!current || current.status === 'cancelled') return;
+      try {
+        const result = await runPageMediaJob({ id, data: payload });
+        applyScrapeCompletedResult(jobs.get(id), result);
+      } catch (err) {
+        const cur = jobs.get(id);
+        if (cur && cur.status !== 'cancelled') {
+          cur.status = 'error';
+          cur.stage = 'error';
+          cur.error = err.message || 'Page scrape failed';
+          cur.log = 'Failed: ' + cur.error;
+          broadcast({ type: 'job', ...cur });
+          scheduleSaveQueueState();
+        }
+      }
+    });
+  }
+
+  return jobData;
+}
+
+app.post('/page-scraper/start', async (req, res) => {
+  const {
+    urls,
+    downloadImages = true,
+    downloadVideos = true,
+    convertWebpToJpeg = true
+  } = req.body || {};
+
+  if (!Array.isArray(urls) || urls.length === 0) {
+    return res.status(400).json({ error: 'Please paste at least one valid webpage URL.' });
+  }
+
+  const validUrls = urls.map(u => String(u).trim()).filter(u => /^https?:\/\//i.test(u));
+  if (validUrls.length === 0) {
+    return res.status(400).json({ error: 'No valid http:// or https:// URLs provided.' });
+  }
+
+  const redisOk = await isRedisAlive();
+  const createdJobs = [];
+
+  for (let i = 0; i < validUrls.length; i++) {
+    const jobData = await enqueuePageMediaJob({
+      pageUrl: validUrls[i],
+      downloadImages,
+      downloadVideos,
+      convertWebpToJpeg,
+      queueIndex: i + 1,
+      queueTotal: validUrls.length,
+      redisOk
+    });
+    createdJobs.push(jobData);
+  }
+
+  scheduleSaveQueueState();
+  res.json({ started: createdJobs.map(j => j.id), jobs: createdJobs });
 });
 
 // ── Instagram Profile Download Endpoint ──────────────────────────────────────
@@ -2548,6 +2878,20 @@ app.post(['/jobs/retry/:id', '/scraper/retry/:id'], async (req, res) => {
       queueTotal: old.queueTotal || 1,
       redisOk
     });
+    return res.json({ ok: true, job: jobData });
+  }
+
+  if (old.type === 'page_media') {
+    const jobData = await enqueuePageMediaJob({
+      pageUrl: old.url,
+      downloadImages: old.downloadImages !== false,
+      downloadVideos: old.downloadVideos !== false,
+      convertWebpToJpeg: old.convertWebpToJpeg !== false,
+      queueIndex: old.queueIndex || 1,
+      queueTotal: old.queueTotal || 1,
+      redisOk
+    });
+    scheduleSaveQueueState();
     return res.json({ ok: true, job: jobData });
   }
 

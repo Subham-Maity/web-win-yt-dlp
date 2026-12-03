@@ -1551,6 +1551,9 @@
       🌐 Full Webpage Scraper
       <span class="scraper-feature-badge">✨ Full Webpage Scraper</span>
     </button>
+    <button class="tab-btn" id="tabPageMediaBtn" onclick="switchTab('pageMedia')">
+      🖼️ Page Scraper (Image / Video)
+    </button>
   </div>
 
   <!-- TAB 1: Standard URL Downloader -->
@@ -1739,6 +1742,57 @@
           </div>
         </div>
         <div class="scraper-item-list" id="scraperItemList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 4: Page Scraper (Image / Video) -->
+  <div class="tab-panel" id="tabPanelPageMedia">
+    <div class="card scraper-theme">
+      <div class="card-header-area" style="flex-wrap:wrap; gap:10px;">
+        <div class="card-title">
+          <span>Page Scraper (Image / Video)</span>
+          <span class="scraper-feature-badge">Auto-Scroll • WebP → JPEG</span>
+        </div>
+      </div>
+
+      <div class="scraper-howto">
+        <div class="scraper-howto-title">ℹ️ How Page Scraper (Image / Video) Works</div>
+        <ul>
+          <li><strong>1. Auto-Scroll & Capture:</strong> Opens each link in a real browser session, scrolls smoothly from top to bottom to load all lazy images & videos, and extracts full-resolution media.</li>
+          <li><strong>2. Auto Convert WebP → JPEG:</strong> Automatically converts downloaded <code>.webp</code> images into clean <code>.jpg</code> files and saves everything into a titled subfolder inside <code>Downloads/yt-dlp/</code>.</li>
+        </ul>
+      </div>
+
+      <div style="margin-bottom:14px;">
+        <label style="display:block; font-size:0.75rem; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:0.06em; margin-bottom:6px;">
+          Paste Gallery / Comic / Video Page URLs (one per line)
+        </label>
+        <textarea id="pageMediaUrlsInput" class="text-input" rows="4" style="width:100%; resize:vertical; font-family:'JetBrains Mono', monospace; font-size:0.82rem; padding:12px;" placeholder="https://example.com/gallery/chapter-1&#10;https://example.com/comics/issue-2"></textarea>
+      </div>
+
+      <div style="display:flex; flex-wrap:wrap; gap:16px; align-items:center; margin-bottom:16px; font-size:0.82rem; color:var(--text);">
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+          <input type="checkbox" id="chkPageMediaImages" checked />
+          <span>🖼️ Download All Images</span>
+        </label>
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+          <input type="checkbox" id="chkPageMediaWebpToJpg" checked />
+          <span>🔄 Convert .webp → .jpg (JPEG)</span>
+        </label>
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+          <input type="checkbox" id="chkPageMediaVideos" checked />
+          <span>🎬 Also Download Videos (if found)</span>
+        </label>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn btn-primary" id="btnStartPageMedia" onclick="startPageMediaScrape()">
+          ⬇️ Auto-Scroll & Download All
+        </button>
+        <button class="btn btn-ghost" onclick="document.getElementById('pageMediaUrlsInput').value=''">
+          ✕ Clear Input
+        </button>
       </div>
     </div>
   </div>
@@ -2008,16 +2062,20 @@
     const stdBtn = document.getElementById('tabStdBtn');
     const igBtn  = document.getElementById('tabIgBtn');
     const scrBtn = document.getElementById('tabScraperBtn');
+    const pmBtn  = document.getElementById('tabPageMediaBtn');
     const stdPnl = document.getElementById('tabPanelStd');
     const igPnl  = document.getElementById('tabPanelIg');
     const scrPnl = document.getElementById('tabPanelScraper');
+    const pmPnl  = document.getElementById('tabPanelPageMedia');
 
     stdBtn.className = 'tab-btn';
     igBtn.className  = 'tab-btn';
     scrBtn.className = 'tab-btn';
+    if (pmBtn) pmBtn.className = 'tab-btn';
     stdPnl.className = 'tab-panel';
     igPnl.className  = 'tab-panel';
     scrPnl.className = 'tab-panel';
+    if (pmPnl) pmPnl.className = 'tab-panel';
 
     if (tab === 'ig') {
       igBtn.className = 'tab-btn active active-ig';
@@ -2029,6 +2087,10 @@
       refreshScraperBridgeStatus();
       refreshScraperCookieStatus();
       document.getElementById('scraperUrlInput').focus();
+    } else if (tab === 'pageMedia') {
+      if (pmBtn) pmBtn.className = 'tab-btn active active-scraper';
+      if (pmPnl) pmPnl.className = 'tab-panel active';
+      document.getElementById('pageMediaUrlsInput')?.focus();
     } else {
       stdBtn.className = 'tab-btn active';
       stdPnl.className = 'tab-panel active';
@@ -2203,10 +2265,11 @@
     const existing = document.getElementById('job-' + id);
     const isIg = j.type === 'instagram_profile';
     const isScr = j.type === 'web_scrape';
+    const isPageMedia = j.type === 'page_media';
     const isLulu = j.type === 'lulustream';
     const isVidara = j.type === 'vidara';
-    const typeClass = isIg ? 'ig-job ' : isScr ? 'scr-job ' : isLulu ? 'lulu-job ' : isVidara ? 'vidara-job ' : '';
-    const activeIcon = isIg ? '📸' : isScr ? '🌐' : isLulu ? '⚡' : isVidara ? '🎬' : '⬇️';
+    const typeClass = isIg ? 'ig-job ' : (isScr || isPageMedia) ? 'scr-job ' : isLulu ? 'lulu-job ' : isVidara ? 'vidara-job ' : '';
+    const activeIcon = isIg ? '📸' : isPageMedia ? '🖼️' : isScr ? '🌐' : isLulu ? '⚡' : isVidara ? '🎬' : '⬇️';
 
     const icons = { done: '✅', error: '❌', cancelled: '⛔', downloading: activeIcon, queued: '🕐' };
     const icon = icons[j.status] || activeIcon;
@@ -2220,8 +2283,8 @@
       existing.className = `job-card ${typeClass}${j.status}`;
       const badgesEl = existing.querySelector('.job-badges');
       if (badgesEl) {
-        const badgeClass = isIg ? 'badge-ig-pill' : isScr ? 'badge-scr-pill' : isLulu ? 'badge-lulu-pill' : isVidara ? 'badge-vidara-pill' : 'badge-std-pill';
-        const badgeText  = j.badge || (isIg ? 'Instagram Profile Download' : isScr ? 'Webpage Scraper (1-by-1)' : isLulu ? 'Lulustream Video' : isVidara ? 'Vidara Video' : 'Video Download');
+        const badgeClass = isIg ? 'badge-ig-pill' : (isScr || isPageMedia) ? 'badge-scr-pill' : isLulu ? 'badge-lulu-pill' : isVidara ? 'badge-vidara-pill' : 'badge-std-pill';
+        const badgeText  = j.badge || (isIg ? 'Instagram Profile Download' : isPageMedia ? 'Page Scraper (Image / Video)' : isScr ? 'Webpage Scraper (1-by-1)' : isLulu ? 'Lulustream Video' : isVidara ? 'Vidara Video' : 'Video Download');
         badgesEl.innerHTML = `${indexPillHtml}<span class="badge-pill ${badgeClass}">${badgeText}</span>`;
       }
       const statusArea = existing.querySelector('.job-status-area');
@@ -2247,8 +2310,8 @@
       card.className = `job-card ${typeClass}${j.status}`;
       card.id = 'job-' + id;
 
-      const badgeClass = isIg ? 'badge-ig-pill' : isScr ? 'badge-scr-pill' : isLulu ? 'badge-lulu-pill' : isVidara ? 'badge-vidara-pill' : 'badge-std-pill';
-      const badgeText  = j.badge || (isIg ? 'Instagram Profile Download' : isScr ? 'Webpage Scraper (1-by-1)' : isLulu ? 'Lulustream Video' : isVidara ? 'Vidara Video' : 'Video Download');
+      const badgeClass = isIg ? 'badge-ig-pill' : (isScr || isPageMedia) ? 'badge-scr-pill' : isLulu ? 'badge-lulu-pill' : isVidara ? 'badge-vidara-pill' : 'badge-std-pill';
+      const badgeText  = j.badge || (isIg ? 'Instagram Profile Download' : isPageMedia ? 'Page Scraper (Image / Video)' : isScr ? 'Webpage Scraper (1-by-1)' : isLulu ? 'Lulustream Video' : isVidara ? 'Vidara Video' : 'Video Download');
 
       card.innerHTML = `
         <div class="job-top">
@@ -3292,6 +3355,37 @@
       fetchInfo();
     } catch (e) {
       toast('❌ ' + e.message);
+    }
+  }
+
+  async function startPageMediaScrape() {
+    const raw = document.getElementById('pageMediaUrlsInput').value || '';
+    const urls = raw.split(/[\n\r\s]+/).map(s => s.trim()).filter(s => /^https?:\/\//i.test(s));
+    if (urls.length === 0) {
+      toast('⚠️ Please paste at least one valid http:// or https:// URL');
+      return;
+    }
+
+    const downloadImages = document.getElementById('chkPageMediaImages').checked;
+    const convertWebpToJpeg = document.getElementById('chkPageMediaWebpToJpg').checked;
+    const downloadVideos = document.getElementById('chkPageMediaVideos').checked;
+
+    const btn = document.getElementById('btnStartPageMedia');
+    btn.disabled = true;
+    try {
+      const res = await fetch('/page-scraper/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ urls, downloadImages, convertWebpToJpeg, downloadVideos })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to start page scraper');
+      if (Array.isArray(data.jobs)) data.jobs.forEach(j => handleJob(j));
+      toast(`🖼️ Queued ${urls.length} page(s) for auto-scroll & download`);
+    } catch (e) {
+      toast('❌ ' + e.message, 4500);
+    } finally {
+      btn.disabled = false;
     }
   }
 </script>

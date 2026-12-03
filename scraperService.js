@@ -1091,6 +1091,331 @@ async function sniffMediaStream({ url, mode = 'auto', cookiesFilePath, abortSign
   return { ...data, via: 'cdp' };
 }
 
+// ── Generic Auto-Scroll Page Media Scraper (Images & Videos) ──────────────────
+async function scrapePageAllMedia({ url, cookiesFilePath, abortSignal = null, onStatus = null, processMedia = null }) {
+  if (!url || typeof url !== 'string') {
+    throw new Error('Valid webpage URL is required.');
+  }
+  if (abortSignal && abortSignal.aborted) {
+    throw new Error('Cancelled by user');
+  }
+
+  const browserInfo = await ensureCdpBrowser({ visible: false });
+  const browserWs = await openWebSocket(browserInfo.webSocketDebuggerUrl);
+
+  let targetId = null;
+  let pageWs = null;
+
+  try {
+    const created = await sendCdpCommand(browserWs, 1, 'Target.createTarget', { url: 'about:blank' });
+    targetId = created.targetId;
+    pageWs = await openWebSocket(`ws://127.0.0.1:${SCRAPER_CDP_PORT}/devtools/page/${targetId}`);
+
+    let cmdId = 10;
+    await sendCdpCommand(pageWs, ++cmdId, 'Page.enable');
+    await sendCdpCommand(pageWs, ++cmdId, 'Network.enable');
+    await sendCdpCommand(pageWs, ++cmdId, 'Runtime.enable');
+
+    const fileCookies = getCookiesForUrl(cookiesFilePath, url);
+    if (fileCookies.length > 0) {
+      try {
+        await sendCdpCommand(pageWs, ++cmdId, 'Network.setCookies', {
+          cookies: fileCookies.map(c => ({
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path || '/',
+            secure: c.secure,
+            url
+          }))
+        });
+      } catch (_) {}
+    }
+
+    const manifestImages = [];
+    const sniffedVideos = [];
+    const seenManifest = new Set();
+    const seenVideo = new Set();
+    const manifestReqMap = new Map();
+    let lastUserAgent = '';
+
+    pageWs.addEventListener('message', (ev) => {
+      try {
+        const m = JSON.parse(ev.data);
+        if (m.method === 'Network.requestWillBeSent' && m.params && m.params.request) {
+          const req = m.params.request;
+          if (req.headers && (req.headers['User-Agent'] || req.headers['user-agent'])) {
+            lastUserAgent = req.headers['User-Agent'] || req.headers['user-agent'];
+          }
+          const prio = classifyStreamCandidate(req.url, '');
+          if (prio >= 75 && !seenVideo.has(req.url)) {
+            seenVideo.add(req.url);
+            sniffedVideos.push(req.url);
+          }
+        } else if (m.method === 'Network.responseReceived' && m.params && m.params.response) {
+          const resp = m.params.response;
+          const mime = (resp.mimeType || '').toLowerCase();
+          const prio = classifyStreamCandidate(resp.url, mime);
+          if (prio >= 75 && !seenVideo.has(resp.url)) {
+            seenVideo.add(resp.url);
+            sniffedVideos.push(resp.url);
+          }
+          if (resp.status === 200 && (mime.includes('xml') || mime.includes('json') || /\.xml(\?|$)/i.test(resp.url))) {
+            manifestReqMap.set(m.params.requestId, { url: resp.url, mime });
+          }
+        } else if (m.method === 'Network.loadingFinished' && m.params && manifestReqMap.has(m.params.requestId)) {
+          const meta = manifestReqMap.get(m.params.requestId);
+          manifestReqMap.delete(m.params.requestId);
+          sendCdpCommand(pageWs, ++cmdId, 'Network.getResponseBody', { requestId: m.params.requestId }, 4000)
+            .then((bodyRes) => {
+              if (!bodyRes || !bodyRes.body) return;
+              const text = bodyRes.base64Encoded
+                ? Buffer.from(bodyRes.body, 'base64').toString('utf8')
+                : bodyRes.body;
+              // Extract standard gallery XML imageURL / largeImageURL attributes
+              if (meta.mime.includes('xml') || text.includes('imageURL=')) {
+                const xmlMatches = text.matchAll(/(?:largeImageURL|imageURL)=["']([^"']+)["']/gi);
+                for (const xm of xmlMatches) {
+                  try {
+                    const abs = new URL(xm[1], meta.url).href;
+                    if (!seenManifest.has(abs)) {
+                      seenManifest.add(abs);
+                      manifestImages.push(abs);
+                    }
+                  } catch (_) {}
+                }
+              }
+            })
+            .catch(() => {});
+        }
+      } catch (_) {}
+    });
+
+    if (onStatus) onStatus('Opening page in browser...');
+    await sendCdpCommand(pageWs, ++cmdId, 'Page.navigate', { url });
+
+    // Wait for initial load & any security challenge screen to clear
+    for (let w = 0; w < 18; w++) {
+      if (abortSignal && abortSignal.aborted) throw new Error('Cancelled by user');
+      await new Promise(r => setTimeout(r, 800));
+      try {
+        const stateOut = await sendCdpCommand(pageWs, ++cmdId, 'Runtime.evaluate', {
+          expression: `({ ready: document.readyState, title: document.title || '', imgs: document.querySelectorAll('img').length })`,
+          returnByValue: true
+        });
+        const st = stateOut && stateOut.result && stateOut.result.value;
+        if (st && st.ready === 'complete' && !/just a moment|attention required|checking your browser/i.test(st.title) && w >= 2) {
+          break;
+        }
+      } catch (_) {}
+    }
+
+    // Auto-scroll smoothly through the entire page to trigger all lazy-loaded images & videos
+    if (onStatus) onStatus('Auto-scrolling page to load all images & videos...');
+    let lastHeight = 0;
+    let sameHeightCount = 0;
+    for (let step = 0; step < 65; step++) {
+      if (abortSignal && abortSignal.aborted) throw new Error('Cancelled by user');
+      const scrollOut = await sendCdpCommand(pageWs, ++cmdId, 'Runtime.evaluate', {
+        expression: `(() => {
+          const sh = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
+          const vh = window.innerHeight || 900;
+          const nextY = Math.min(window.scrollY + Math.round(vh * 0.85), sh);
+          window.scrollTo(0, nextY);
+          return { y: window.scrollY, vh, sh };
+        })()`,
+        returnByValue: true
+      }).catch(() => null);
+
+      await new Promise(r => setTimeout(r, 420));
+      const sv = scrollOut && scrollOut.result && scrollOut.result.value;
+      if (sv) {
+        if (sv.y + sv.vh >= sv.sh - 20) {
+          if (sv.sh === lastHeight) {
+            sameHeightCount++;
+            if (sameHeightCount >= 2) break;
+          } else {
+            sameHeightCount = 0;
+          }
+        }
+        lastHeight = sv.sh;
+      }
+    }
+
+    // Final settle pause for last lazy-loaded images
+    await new Promise(r => setTimeout(r, 1200));
+
+    const domOut = await sendCdpCommand(pageWs, ++cmdId, 'Runtime.evaluate', {
+      expression: `(() => {
+        const pageTitle = (document.title || '').trim();
+        const imgExtRe = /\\.(jpe?g|png|webp|gif|avif|bmp)(\\?|$|#)/i;
+        const skipUrlRe = /(?:\\b(?:avatar|logo|favicon|emoji|badge|spinner|loading|placeholder|1x1|pixel|banner|sponsor|doubleclick|googlesyndication)\\b|\\/(?:ads?|icons?)\\/)/i;
+
+        function abs(raw) {
+          if (!raw || typeof raw !== 'string') return '';
+          const t = raw.trim();
+          if (!t || t.startsWith('data:') || t.startsWith('blob:')) return '';
+          try { return new URL(t, location.href).href; } catch (_) { return ''; }
+        }
+
+        function pickBestSrcset(srcset) {
+          if (!srcset) return '';
+          let best = '';
+          let bestW = -1;
+          for (const part of srcset.split(',')) {
+            const pieces = part.trim().split(/\\s+/);
+            if (!pieces[0]) continue;
+            const w = pieces[1] && pieces[1].endsWith('w') ? parseInt(pieces[1], 10) : 0;
+            if (w > bestW || !best) {
+              bestW = w;
+              best = pieces[0];
+            }
+          }
+          return best;
+        }
+
+        const rawImages = [];
+        document.querySelectorAll('img').forEach(img => {
+          if (img.closest('header, nav, footer')) return;
+          const nw = img.naturalWidth || 0;
+          const nh = img.naturalHeight || 0;
+          // Skip obvious tiny UI icons/avatars
+          if (nw > 0 && nh > 0 && nw < 220 && nh < 220) return;
+          // Skip classic horizontal/sidebar ad banner sizes
+          if ((nw === 728 && nh === 90) || (nw === 300 && nh === 250) || (nw === 160 && nh === 600) || (nw === 320 && nh === 50)) return;
+
+          const candidates = [
+            img.getAttribute('data-full-src'),
+            img.getAttribute('data-original'),
+            img.getAttribute('data-lazy-src'),
+            img.getAttribute('data-src'),
+            pickBestSrcset(img.getAttribute('data-srcset') || img.getAttribute('srcset')),
+            img.currentSrc,
+            img.getAttribute('src')
+          ];
+          let chosen = '';
+          for (const c of candidates) {
+            const u = abs(c);
+            if (u) { chosen = u; break; }
+          }
+          if (!chosen || skipUrlRe.test(chosen)) return;
+
+          const anchor = img.closest('a');
+          const anchorHref = anchor ? abs(anchor.getAttribute('href')) : '';
+          const anchorIsImage = anchorHref && imgExtRe.test(anchorHref);
+          const isLinkedToOtherPage = Boolean(anchor && anchorHref && !anchorIsImage && !anchorHref.startsWith('#'));
+
+          rawImages.push({
+            url: anchorIsImage ? anchorHref : chosen,
+            nw,
+            nh,
+            isLinkedToOtherPage
+          });
+        });
+
+        // If the page has unlinked reader/gallery images (e.g. comic/manga pages), filter out linked sidebar thumbnails
+        const unlinkedCount = rawImages.filter(x => !x.isLinkedToOtherPage && (x.nw >= 350 || x.nh >= 350 || x.nw === 0)).length;
+        const filteredImages = unlinkedCount >= 3
+          ? rawImages.filter(x => !x.isLinkedToOtherPage)
+          : rawImages;
+
+        const videos = [];
+        document.querySelectorAll('video').forEach(v => {
+          const s = abs(v.currentSrc || v.getAttribute('src'));
+          if (s) videos.push(s);
+          v.querySelectorAll('source').forEach(srcEl => {
+            const ss = abs(srcEl.getAttribute('src'));
+            if (ss) videos.push(ss);
+          });
+        });
+
+        return {
+          pageTitle,
+          images: filteredImages.map(x => x.url),
+          videos
+        };
+      })()`,
+      returnByValue: true
+    });
+
+    const domVal = (domOut && domOut.result && domOut.result.value) || { pageTitle: '', images: [], videos: [] };
+
+    // Prefer full-res gallery manifest images if captured, otherwise DOM images
+    const combinedImages = [];
+    const seenImg = new Set();
+    const sourceList = manifestImages.length >= 3 ? manifestImages : domVal.images;
+    for (const imgUrl of sourceList) {
+      if (imgUrl && !seenImg.has(imgUrl)) {
+        seenImg.add(imgUrl);
+        combinedImages.push(imgUrl);
+      }
+    }
+
+    const combinedVideos = [];
+    const seenVid = new Set();
+    for (const vUrl of [...sniffedVideos, ...domVal.videos]) {
+      if (vUrl && !seenVid.has(vUrl)) {
+        seenVid.add(vUrl);
+        combinedVideos.push(vUrl);
+      }
+    }
+
+    let cookieHeader = '';
+    try {
+      const cRes = await sendCdpCommand(pageWs, ++cmdId, 'Network.getCookies', {
+        urls: [url, ...combinedImages.slice(0, 5)]
+      });
+      if (cRes && Array.isArray(cRes.cookies) && cRes.cookies.length > 0) {
+        cookieHeader = cRes.cookies.map(c => `${c.name}=${c.value}`).join('; ');
+      }
+    } catch (_) {}
+
+    const fetchInTab = async (targetUrl) => {
+      const evalRes = await sendCdpCommand(pageWs, ++cmdId, 'Runtime.evaluate', {
+        expression: `(async () => {
+          const r = await fetch(${JSON.stringify(targetUrl)}, { credentials: 'include' });
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          const ct = r.headers.get('content-type') || '';
+          const buf = await r.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let bin = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+          }
+          return { ct, b64: btoa(bin) };
+        })()`,
+        awaitPromise: true,
+        returnByValue: true
+      }, 30000);
+      if (evalRes && evalRes.result && evalRes.result.value) {
+        return evalRes.result.value;
+      }
+      throw new Error('Failed to fetch resource in browser tab');
+    };
+
+    const payload = {
+      pageTitle: domVal.pageTitle || url,
+      pageUrl: url,
+      images: combinedImages,
+      videos: combinedVideos,
+      cookieHeader,
+      userAgent: lastUserAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
+    };
+
+    if (typeof processMedia === 'function') {
+      return await processMedia({ ...payload, fetchInTab });
+    }
+    return payload;
+  } finally {
+    try { if (pageWs) pageWs.close(); } catch (_) {}
+    if (targetId) {
+      try { await sendCdpCommand(browserWs, 999, 'Target.closeTarget', { targetId }); } catch (_) {}
+    }
+    try { browserWs.close(); } catch (_) {}
+  }
+}
+
 module.exports = {
   isBridgeConnected,
   getBridgeState,
@@ -1102,6 +1427,7 @@ module.exports = {
   clearDomainCookies,
   ensureCdpBrowser,
   scanWebpage,
-  sniffMediaStream
+  sniffMediaStream,
+  scrapePageAllMedia
 };
 
