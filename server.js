@@ -321,7 +321,8 @@ function runYtdlpDownload(job) {
       useCookies = true,
       abortSignal = null,
       detectExpiry = false,
-      noContinue = false
+      noContinue = false,
+      impersonateTarget = ''
     } = job.data;
     const id = job.id;
 
@@ -366,6 +367,9 @@ function runYtdlpDownload(job) {
 
     if (noContinue) {
       args.push('--no-continue');
+    }
+    if (impersonateTarget) {
+      args.push('--impersonate', impersonateTarget);
     }
 
     if (resolvedHeaders && resolvedHeaders.referer) {
@@ -685,6 +689,86 @@ function runYtdlpDownload(job) {
       reject(err);
     });
   });
+}
+
+const STANDARD_FALLBACK_ERR_RE = /(ConnectionResetError|10054|TransportError|Unable to download webpage|HTTP Error 403|HTTP Error 429|JSONDecodeError|Failed to parse JSON|Unsupported URL|RemoteDisconnected|SSL|timed out)/i;
+
+async function runSmartStandardDownload(job) {
+  const id = job.id;
+  const url = job.data.url;
+  const abortSignal = job.data.abortSignal || null;
+
+  try {
+    return await runYtdlpDownload(job);
+  } catch (firstErr) {
+    const msg = firstErr && firstErr.message ? firstErr.message : '';
+    if ((abortSignal && abortSignal.aborted) || /Cancelled by user/i.test(msg)) {
+      throw firstErr;
+    }
+    if (!STANDARD_FALLBACK_ERR_RE.test(msg) || !/^https?:\/\//i.test(url)) {
+      throw firstErr;
+    }
+
+    const j = jobs.get(id);
+    if (j) {
+      j.status = 'downloading';
+      j.log = 'Connection reset or blocked — retrying with browser TLS impersonation...';
+      broadcast({ type: 'job', ...j });
+    }
+
+    try {
+      return await runYtdlpDownload({
+        ...job,
+        data: { ...job.data, impersonateTarget: 'chrome' }
+      });
+    } catch (secondErr) {
+      const msg2 = secondErr && secondErr.message ? secondErr.message : '';
+      if ((abortSignal && abortSignal.aborted) || /Cancelled by user/i.test(msg2)) {
+        throw secondErr;
+      }
+
+      if (j) {
+        j.status = 'downloading';
+        j.log = 'Extractor failed — sniffing live media stream in browser...';
+        broadcast({ type: 'job', ...j });
+      }
+
+      try {
+        const sniffed = await sniffMediaStream({
+          url,
+          mode: 'auto',
+          cookiesFilePath: COOKIES,
+          abortSignal
+        });
+
+        if (j) {
+          j.title = sniffed.title || j.title;
+          j.streamUrl = sniffed.mediaUrl;
+          j.log = `Stream captured via ${sniffed.via || 'browser'}! Downloading direct media...`;
+          broadcast({ type: 'job', ...j });
+        }
+
+        return await runYtdlpDownload({
+          id,
+          data: {
+            ...job.data,
+            url: sniffed.mediaUrl,
+            customOutputTitle: sniffed.title || undefined,
+            customOutputId: extractOutputIdFromUrl(url),
+            impersonateTarget: 'chrome',
+            resolvedHeaders: {
+              referer: sniffed.referer || url,
+              userAgent: sniffed.userAgent || '',
+              cookieHeader: sniffed.cookieHeader || ''
+            }
+          }
+        });
+      } catch (sniffErr) {
+        // Surface the most informative error if browser sniff also fails
+        throw new Error(`${msg2 || msg} (Browser fallback: ${sniffErr.message})`);
+      }
+    }
+  }
 }
 
 // ── Lulustream Native Video Extractor & Downloader ───────────────────────────
@@ -1233,7 +1317,7 @@ const downloadWorker = new Worker('downloadQueue', async (job) => {
     return await runVidaraDownload(job);
   } else {
     // ⬇️ Standard URL Downloader Job
-    return await runYtdlpDownload(job);
+    return await runSmartStandardDownload(job);
   }
 }, {
   connection: redisOptions,
@@ -1840,7 +1924,7 @@ app.post('/download', async (req, res) => {
       jobData.status = 'downloading';
       jobData.log = 'Starting download directly...';
       broadcast({ type: 'job', ...jobData });
-      runYtdlpDownload({ id, data: { url } })
+      runSmartStandardDownload({ id, data: { url } })
         .then((result) => {
           jobData.status = 'done';
           jobData.progress = 100;
@@ -2658,7 +2742,7 @@ app.post(['/jobs/retry/:id', '/scraper/retry/:id'], async (req, res) => {
     jobData.status = 'downloading';
     jobData.log = 'Starting download directly...';
     broadcast({ type: 'job', ...jobData });
-    runYtdlpDownload({ id, data: { url: old.url } })
+    runSmartStandardDownload({ id, data: { url: old.url } })
       .then((result) => {
         jobData.status = 'done';
         jobData.progress = 100;

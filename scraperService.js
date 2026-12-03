@@ -740,6 +740,7 @@ async function runCdpSniff(url, cookiesFilePath, timeoutMs = 35000, abortSignal 
 
     let bestCandidate = null; // { url, priority, referer, userAgent }
     const requestHeadersMap = new Map();
+    const jsonResponsesMap = new Map(); // requestId -> { url, reqHeaders }
 
     const result = await new Promise((resolve, reject) => {
       let settled = false;
@@ -847,6 +848,47 @@ async function runCdpSniff(url, cookiesFilePath, timeoutMs = 35000, abortSignal 
             const resp = m.params.response || {};
             const reqHeaders = requestHeadersMap.get(m.params.requestId) || {};
             considerCandidate(resp.url, resp.mimeType, reqHeaders);
+            const mime = (resp.mimeType || '').toLowerCase();
+            if (resp.status === 200 && (mime.includes('json') || mime.includes('javascript') || mime.includes('text/plain'))) {
+              jsonResponsesMap.set(m.params.requestId, { url: resp.url, reqHeaders });
+            }
+          } else if (m.method === 'Network.loadingFinished' && m.params && jsonResponsesMap.has(m.params.requestId)) {
+            const meta = jsonResponsesMap.get(m.params.requestId);
+            jsonResponsesMap.delete(m.params.requestId);
+            sendCdpCommand(pageWs, ++cmdId, 'Network.getResponseBody', { requestId: m.params.requestId }, 4000)
+              .then((bodyRes) => {
+                if (!bodyRes || !bodyRes.body) return;
+                const text = bodyRes.base64Encoded
+                  ? Buffer.from(bodyRes.body, 'base64').toString('utf8')
+                  : bodyRes.body;
+                const matches = text.match(/https?:\\?\/\\?\/[^"'\s<>\\)]+?\.(?:m3u8|mpd|mp4|webm|mov)(?:\?[^"'\s<>\\)]*)?/gi);
+                if (!matches || matches.length === 0) return;
+
+                let bestJsonUrl = '';
+                let bestScore = -1;
+                for (const rawMatch of matches) {
+                  const cleanUrl = rawMatch.replace(/\\\//g, '/');
+                  if (isExcluded(cleanUrl)) continue;
+                  const basePrio = classifyStreamCandidate(cleanUrl, '');
+                  if (basePrio <= 40) continue; // skip preview/thumb/ignored
+                  const lower = cleanUrl.toLowerCase();
+                  if (/\/(ads?|vast|preview|thumb|promo)\b/i.test(lower)) continue;
+
+                  // Prefer higher resolution if encoded in filename/URL (e.g. 2160p, 1440p, 1080p, 720p)
+                  let resBonus = 0;
+                  const resM = lower.match(/(\d{3,4})p\b/);
+                  if (resM) resBonus = Math.min(parseInt(resM[1], 10), 4320) / 100;
+                  const score = basePrio + resBonus;
+                  if (score > bestScore) {
+                    bestScore = score;
+                    bestJsonUrl = cleanUrl;
+                  }
+                }
+                if (bestJsonUrl) {
+                  considerCandidate(bestJsonUrl, '', { ...meta.reqHeaders, Referer: meta.reqHeaders.Referer || meta.reqHeaders.referer || url });
+                }
+              })
+              .catch(() => {});
           }
         } catch (_) {}
       });
@@ -936,7 +978,7 @@ async function runCdpSniff(url, cookiesFilePath, timeoutMs = 35000, abortSignal 
                   for (const btn of textBtns) {
                     if (btn.closest('header, nav, footer')) continue;
                     const txt = (btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim();
-                    if (/^(play|play video|watch|watch video|start video|continue|enter|i am 18\+?)$/i.test(txt)) {
+                    if (/^(close\s*&\s*play|skip\s*ad|skip|play|play video|watch|watch video|start video|continue|enter|i am 18\+?)$/i.test(txt)) {
                       if (tryUsePlayEl(btn)) break;
                     }
                   }
