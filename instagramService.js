@@ -3,6 +3,135 @@ const path = require('path');
 const os = require('os');
 const fs = require('fs');
 
+const VIDEO_EXT_RE = /\.(mp4|webm|mov|mkv|m4v|avi)$/i;
+const IMAGE_EXT_RE = /\.(jpg|jpeg|png|webp|avif|heic|bmp)$/i;
+
+function probeVideoCodec(filePath) {
+  return new Promise((resolve) => {
+    const proc = spawn('ffprobe', [
+      '-v', 'error',
+      '-select_streams', 'v:0',
+      '-show_entries', 'stream=codec_name',
+      '-of', 'default=noprint_wrappers=1:nokey=1',
+      filePath
+    ], { windowsHide: true });
+    let out = '';
+    proc.stdout.on('data', d => out += d.toString());
+    proc.on('close', () => resolve(out.trim().toLowerCase()));
+    proc.on('error', () => resolve(''));
+  });
+}
+
+function runFfmpegConvert(args, onProc) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('ffmpeg', args, { windowsHide: true });
+    if (onProc) onProc(proc);
+    let errBuf = '';
+    proc.stderr.on('data', d => {
+      errBuf += d.toString();
+      if (errBuf.length > 4000) errBuf = errBuf.slice(-2000);
+    });
+    proc.on('close', (code) => {
+      if (onProc) onProc(null);
+      if (code === 0) resolve();
+      else reject(new Error(errBuf.trim().split('\n').pop() || `ffmpeg exited with code ${code}`));
+    });
+    proc.on('error', (err) => {
+      if (onProc) onProc(null);
+      reject(err);
+    });
+  });
+}
+
+async function convertSingleMediaFile(filePath, outputFormat = 'mp4_h264', onProc = null) {
+  if (!outputFormat || outputFormat === 'raw') return { converted: false, finalPath: filePath };
+  if (!filePath || !fs.existsSync(filePath)) return { converted: false, finalPath: filePath };
+
+  const ext = path.extname(filePath).toLowerCase();
+  const parsed = path.parse(filePath);
+  const baseNoExt = path.join(parsed.dir, parsed.name);
+
+  if (VIDEO_EXT_RE.test(ext)) {
+    const targetExt = outputFormat === 'mkv_h264' ? '.mkv' : '.mp4';
+    const isLossless = outputFormat === 'mp4_lossless';
+    const codec = await probeVideoCodec(filePath);
+
+    // Already in desired container and H.264 codec (and not requesting lossless re-encode)
+    if (!isLossless && codec === 'h264' && ext === targetExt) {
+      return { converted: false, finalPath: filePath };
+    }
+
+    const tmpOut = `${baseNoExt}.converting${targetExt}`;
+    const finalOut = `${baseNoExt}${targetExt}`;
+
+    let ffArgs;
+    if (!isLossless && codec === 'h264' && targetExt === '.mkv') {
+      // Lossless stream remux to MKV
+      ffArgs = ['-y', '-i', filePath, '-c', 'copy', tmpOut];
+    } else if (isLossless) {
+      ffArgs = [
+        '-y', '-i', filePath,
+        '-c:v', 'libx264', '-crf', '0', '-preset', 'fast',
+        '-c:a', 'aac', '-b:a', '256k',
+        '-movflags', '+faststart',
+        tmpOut
+      ];
+    } else {
+      ffArgs = [
+        '-y', '-i', filePath,
+        '-c:v', 'libx264', '-crf', '15', '-preset', 'fast', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '192k',
+        ...(targetExt === '.mp4' ? ['-movflags', '+faststart'] : []),
+        tmpOut
+      ];
+    }
+
+    await runFfmpegConvert(ffArgs, onProc);
+    if (fs.existsSync(tmpOut) && fs.statSync(tmpOut).size > 0) {
+      if (filePath.toLowerCase() !== finalOut.toLowerCase() || fs.existsSync(filePath)) {
+        try { fs.unlinkSync(filePath); } catch (_) {}
+      }
+      fs.renameSync(tmpOut, finalOut);
+      return { converted: true, finalPath: finalOut };
+    }
+    return { converted: false, finalPath: filePath };
+  }
+
+  if (IMAGE_EXT_RE.test(ext)) {
+    const targetExt = outputFormat === 'mp4_png' ? '.png' : '.jpg';
+    // If target is JPEG and file is already .jpg, keep as-is
+    if (targetExt === '.jpg' && ext === '.jpg') {
+      return { converted: false, finalPath: filePath };
+    }
+    // If target is PNG and file is already .png, keep as-is
+    if (targetExt === '.png' && ext === '.png') {
+      return { converted: false, finalPath: filePath };
+    }
+    // Rename .jpeg -> .jpg directly without re-encoding
+    if (targetExt === '.jpg' && ext === '.jpeg') {
+      const finalOut = `${baseNoExt}.jpg`;
+      fs.renameSync(filePath, finalOut);
+      return { converted: true, finalPath: finalOut };
+    }
+
+    const tmpOut = `${baseNoExt}.converting${targetExt}`;
+    const finalOut = `${baseNoExt}${targetExt}`;
+    const ffArgs = targetExt === '.jpg'
+      ? ['-y', '-i', filePath, '-q:v', outputFormat === 'mp4_lossless' ? '1' : '2', tmpOut]
+      : ['-y', '-i', filePath, tmpOut];
+
+    await runFfmpegConvert(ffArgs, onProc);
+    if (fs.existsSync(tmpOut) && fs.statSync(tmpOut).size > 0) {
+      try { fs.unlinkSync(filePath); } catch (_) {}
+      fs.renameSync(tmpOut, finalOut);
+      return { converted: true, finalPath: finalOut };
+    }
+    return { converted: false, finalPath: filePath };
+  }
+
+  return { converted: false, finalPath: filePath };
+}
+
 /**
  * Extracts a clean Instagram username from various input formats:
  * - https://www.instagram.com/cristiano/
@@ -54,6 +183,7 @@ function downloadInstagramProfile({
   jobId,
   username,
   mediaScope = 'all', // 'all' (photos + videos), 'video' (videos only), 'image' (photos only)
+  outputFormat = 'mp4_h264', // 'mp4_h264' (default), 'mp4_lossless', 'mkv_h264', 'mp4_png', 'raw'
   cookieSource = 'cookies.txt',
   downloadDir,
   cookiesFile,
@@ -154,13 +284,61 @@ function downloadInstagramProfile({
     }
 
     let downloadedCount = 0;
+    let convertedCount = 0;
     let currentFile = 'Connecting to Instagram...';
     let stderrBuf = '';
     let stdoutBuf = '';
+    let convertChain = Promise.resolve();
+    let activeConvertProc = null;
+    let aborted = false;
 
     if (onProgress) {
       onProgress({ downloadedCount: 0, currentFile, log: `Starting scraper for @${username}...` });
     }
+
+    const enqueueFileConversion = (rawLine, fileNameOnly) => {
+      if (!outputFormat || outputFormat === 'raw') return;
+      if (rawLine.startsWith('#')) return; // skipped existing file
+      let candidatePath = rawLine;
+      if (!fs.existsSync(candidatePath)) {
+        candidatePath = path.join(targetDir, fileNameOnly);
+      }
+      if (!fs.existsSync(candidatePath)) return;
+
+      convertChain = convertChain.then(async () => {
+        if (aborted) return;
+        try {
+          if (onProgress) {
+            onProgress({
+              downloadedCount,
+              currentFile: fileNameOnly,
+              log: `🔄 Converting ${fileNameOnly} (${outputFormat.toUpperCase().replace('_', ' ')})...`
+            });
+          }
+          const res = await convertSingleMediaFile(candidatePath, outputFormat, (p) => {
+            activeConvertProc = p;
+          });
+          if (res.converted) {
+            convertedCount++;
+            if (onProgress) {
+              onProgress({
+                downloadedCount,
+                currentFile: path.basename(res.finalPath),
+                log: `✅ Converted → ${path.basename(res.finalPath)}`
+              });
+            }
+          }
+        } catch (convErr) {
+          if (onProgress) {
+            onProgress({
+              downloadedCount,
+              currentFile: fileNameOnly,
+              log: `⚠️ Convert skipped for ${fileNameOnly}: ${convErr.message}`
+            });
+          }
+        }
+      });
+    };
 
     const handleOutputChunk = (chunk) => {
       const text = chunk.toString();
@@ -172,13 +350,14 @@ function downloadInstagramProfile({
         if (!line) continue;
 
         // Detect downloaded media file patterns (photos and videos)
-        const mediaMatch = line.match(/([a-zA-Z0-9_\-\.]+\.(?:mp4|webm|mov|mkv|jpg|jpeg|png|webp))/i);
+        const mediaMatch = line.match(/([a-zA-Z0-9_\-\.]+\.(?:mp4|webm|mov|mkv|jpg|jpeg|png|webp|avif|heic))/i);
         if (mediaMatch) {
           currentFile = mediaMatch[1];
           downloadedCount++;
           if (onProgress) {
             onProgress({ downloadedCount, currentFile, log: `Downloaded ${currentFile}` });
           }
+          enqueueFileConversion(line, currentFile);
         } else if (line.includes('429') || line.includes('Too Many Requests')) {
           if (onProgress) {
             onProgress({ downloadedCount, currentFile: 'Rate Limit (429)', log: 'Instagram rate limit (429) hit. Switch to browser session!' });
@@ -202,23 +381,34 @@ function downloadInstagramProfile({
       handleOutputChunk(chunk);
     });
 
-    proc.on('close', (code) => {
+    proc.on('close', async (code, signal) => {
       cleanupTempCookies();
+      if (signal === 'SIGTERM' || signal === 'SIGKILL') {
+        aborted = true;
+        if (activeConvertProc) {
+          try { activeConvertProc.kill('SIGKILL'); } catch (_) {}
+        }
+      }
       if (activeProcesses && jobId) {
         activeProcesses.delete(jobId);
+      }
+
+      if (!aborted) {
+        await convertChain;
       }
 
       // Check if files actually exist in targetDir
       let totalFiles = 0;
       try {
         const files = fs.readdirSync(targetDir);
-        totalFiles = files.filter(f => /\.(mp4|webm|mov|mkv|jpg|jpeg|png|webp)$/i.test(f)).length;
+        totalFiles = files.filter(f => /\.(mp4|webm|mov|mkv|jpg|jpeg|png|webp|avif|heic)$/i.test(f)).length;
       } catch (_) {}
 
       if (code === 0 || totalFiles > 0) {
         resolve({
           success: true,
           downloadedCount: Math.max(downloadedCount, totalFiles),
+          convertedCount,
           folder: targetDir
         });
       } else {
@@ -253,5 +443,7 @@ function downloadInstagramProfile({
 module.exports = {
   extractInstagramUsername,
   isInstaloaderAvailable,
-  downloadInstagramProfile
+  downloadInstagramProfile,
+  convertSingleMediaFile,
+  probeVideoCodec
 };

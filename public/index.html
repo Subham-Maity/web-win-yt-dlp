@@ -1619,6 +1619,16 @@
             <option value="image">📸 Photos & Images Only</option>
           </select>
         </div>
+        <div class="control-group">
+          <label>Output Format (Auto-Convert During Download)</label>
+          <select class="select-input" id="igOutputFormat">
+            <option value="mp4_h264" selected>🎬 MP4 (H.264 Visually Lossless) + 🖼️ JPEG (Default)</option>
+            <option value="mp4_lossless">💎 MP4 (H.264 Lossless CRF 0) + 🖼️ JPEG</option>
+            <option value="mkv_h264">🎞️ MKV (H.264) + 🖼️ JPEG</option>
+            <option value="mp4_png">🎬 MP4 (H.264) + 🖼️ PNG (Lossless)</option>
+            <option value="raw">📦 Raw / Original (No Conversion)</option>
+          </select>
+        </div>
       </div>
 
       <div class="hint-box" id="igCookieAlert">
@@ -2591,6 +2601,7 @@
 
     const cookieSource = document.getElementById('igCookieSource').value;
     const mediaScope = document.getElementById('igMediaScope') ? document.getElementById('igMediaScope').value : 'all';
+    const outputFormat = document.getElementById('igOutputFormat') ? document.getElementById('igOutputFormat').value : 'mp4_h264';
     const btn = document.getElementById('btnIgDownload');
     btn.disabled = true;
     btn.textContent = '⏳ Starting Profile Media Download…';
@@ -2599,7 +2610,7 @@
       const r = await fetch('/download/instagram-profile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ profileUrl, cookieSource, mediaScope })
+        body: JSON.stringify({ profileUrl, cookieSource, mediaScope, outputFormat })
       });
       const d = await r.json();
       if (!r.ok) {

@@ -1280,11 +1280,12 @@ const downloadWorker = new Worker('downloadQueue', async (job) => {
 
   if (job.data.type === 'instagram_profile') {
     // 📸 Instagram Profile Downloader Job
-    const { username, cookieSource, mediaScope } = job.data;
+    const { username, cookieSource, mediaScope, outputFormat } = job.data;
     const res = await downloadInstagramProfile({
       jobId: job.id,
       username,
       mediaScope: mediaScope || 'all',
+      outputFormat: outputFormat || 'mp4_h264',
       cookieSource,
       downloadDir: DOWNLOAD_DIR,
       cookiesFile: COOKIES,
@@ -2311,7 +2312,7 @@ app.post('/page-scraper/start', async (req, res) => {
 
 // ── Instagram Profile Download Endpoint ──────────────────────────────────────
 app.post('/download/instagram-profile', async (req, res) => {
-  const { profileUrl, cookieSource, mediaScope } = req.body;
+  const { profileUrl, cookieSource, mediaScope, outputFormat } = req.body;
   if (!profileUrl) {
     return res.status(400).json({ error: 'Instagram profile URL or username is required.' });
   }
@@ -2324,6 +2325,7 @@ app.post('/download/instagram-profile', async (req, res) => {
   }
 
   const scope = mediaScope || 'all';
+  const format = outputFormat || 'mp4_h264';
   const scopeLabel = scope === 'video' ? 'Videos & Reels' : scope === 'image' ? 'Photos' : 'All Media';
 
   const id = `ig_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -2331,6 +2333,8 @@ app.post('/download/instagram-profile', async (req, res) => {
     id,
     type: 'instagram_profile',
     username,
+    mediaScope: scope,
+    outputFormat: format,
     url: `https://www.instagram.com/${username}/`,
     status: 'queued',
     progress: 0,
@@ -2350,6 +2354,7 @@ app.post('/download/instagram-profile', async (req, res) => {
       jobId: id,
       username,
       mediaScope: scope,
+      outputFormat: format,
       cookieSource: cookieSource || 'cookies.txt',
       downloadDir: DOWNLOAD_DIR,
       cookiesFile: COOKIES,
@@ -2393,6 +2398,7 @@ app.post('/download/instagram-profile', async (req, res) => {
           username,
           cookieSource: cookieSource || 'cookies.txt',
           mediaScope: scope,
+          outputFormat: format,
           profileUrl
         }, { jobId: id }),
         new Promise((_, reject) => setTimeout(() => reject(new Error('BullMQ timeout')), 1500))
@@ -2899,10 +2905,14 @@ app.post(['/jobs/retry/:id', '/scraper/retry/:id'], async (req, res) => {
   if (old.type === 'instagram_profile') {
     const id = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const username = old.username || extractInstagramUsername(old.url) || 'unknown';
+    const format = old.outputFormat || 'mp4_h264';
+    const scope = old.mediaScope || 'all';
     const jobData = {
       id,
       type: 'instagram_profile',
       username,
+      mediaScope: scope,
+      outputFormat: format,
       url: old.url || `https://www.instagram.com/${username}/`,
       status: redisOk ? 'queued' : 'downloading',
       progress: 0,
@@ -2922,6 +2932,8 @@ app.post(['/jobs/retry/:id', '/scraper/retry/:id'], async (req, res) => {
             type: 'instagram_profile',
             username,
             cookieSource: 'cookies.txt',
+            mediaScope: scope,
+            outputFormat: format,
             profileUrl: old.url
           }, { jobId: id }),
           new Promise((_, reject) => setTimeout(() => reject(new Error('BullMQ timeout')), 1500))
