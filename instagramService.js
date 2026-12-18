@@ -414,7 +414,9 @@ function downloadInstagramProfile({
       } else {
         // Parse error message
         let errMsg = 'Failed to download Instagram profile.';
-        if (stderrBuf.includes('429') || stdoutBuf.includes('429') || stderrBuf.includes('Too Many Requests')) {
+        if (stderrBuf.includes('HTTP redirect to home page') || stdoutBuf.includes('HTTP redirect to home page')) {
+          errMsg = 'Instagram session expired or rejected (redirected to home page). Click "🔑 Login Popup / Sync" to refresh your cookies.txt session.';
+        } else if (stderrBuf.includes('429') || stdoutBuf.includes('429') || stderrBuf.includes('Too Many Requests')) {
           errMsg = 'Instagram rate-limit (429): Instagram blocked profile scraping without an active login. Fix: Export cookies from your logged-in browser session into cookies.txt (ensure "sessionid" is included).';
         } else if (stderrBuf.includes('login') || stderrBuf.includes('Login') || stdoutBuf.includes('Login') || stderrBuf.includes('checkpoint_required')) {
           errMsg = 'Instagram login session required. Please export cookies from your logged-in browser into cookies.txt (ensure "sessionid" is included).';
