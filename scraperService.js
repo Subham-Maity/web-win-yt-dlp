@@ -1214,20 +1214,21 @@ async function scrapePageAllMedia({ url, cookiesFilePath, abortSignal = null, on
     if (onStatus) onStatus('Auto-scrolling page to load all images & videos...');
     let lastHeight = 0;
     let sameHeightCount = 0;
-    for (let step = 0; step < 65; step++) {
+    for (let step = 0; step < 220; step++) {
       if (abortSignal && abortSignal.aborted) throw new Error('Cancelled by user');
       const scrollOut = await sendCdpCommand(pageWs, ++cmdId, 'Runtime.evaluate', {
         expression: `(() => {
           const sh = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
           const vh = window.innerHeight || 900;
-          const nextY = Math.min(window.scrollY + Math.round(vh * 0.85), sh);
+          const jump = Math.max(Math.round(vh * 0.9), Math.ceil(sh / 120));
+          const nextY = Math.min(window.scrollY + jump, sh);
           window.scrollTo(0, nextY);
           return { y: window.scrollY, vh, sh };
         })()`,
         returnByValue: true
       }).catch(() => null);
 
-      await new Promise(r => setTimeout(r, 420));
+      await new Promise(r => setTimeout(r, 250));
       const sv = scrollOut && scrollOut.result && scrollOut.result.value;
       if (sv) {
         if (sv.y + sv.vh >= sv.sh - 20) {
@@ -1276,13 +1277,23 @@ async function scrapePageAllMedia({ url, cookiesFilePath, abortSignal = null, on
 
         const rawImages = [];
         document.querySelectorAll('img').forEach(img => {
-          if (img.closest('header, nav, footer')) return;
+          if (img.closest('nav')) return;
+          const hf = img.closest('header, footer');
+          if (hf) {
+            const hfRect = hf.getBoundingClientRect();
+            // Skip normal site header/footer chrome (<450px tall), but allow broken themes where <header> wraps the main article
+            if (hfRect.height > 0 && hfRect.height < 450) return;
+          }
           const nw = img.naturalWidth || 0;
           const nh = img.naturalHeight || 0;
+          const aw = parseInt(img.getAttribute('width') || '0', 10) || 0;
+          const ah = parseInt(img.getAttribute('height') || '0', 10) || 0;
+          const ew = nw || aw;
+          const eh = nh || ah;
           // Skip obvious tiny UI icons/avatars
-          if (nw > 0 && nh > 0 && nw < 220 && nh < 220) return;
+          if (ew > 0 && eh > 0 && ew < 220 && eh < 220) return;
           // Skip classic horizontal/sidebar ad banner sizes
-          if ((nw === 728 && nh === 90) || (nw === 300 && nh === 250) || (nw === 160 && nh === 600) || (nw === 320 && nh === 50)) return;
+          if ((ew === 728 && eh === 90) || (ew === 300 && eh === 250) || (ew === 160 && eh === 600) || (ew === 320 && eh === 50)) return;
 
           const candidates = [
             img.getAttribute('data-full-src'),
