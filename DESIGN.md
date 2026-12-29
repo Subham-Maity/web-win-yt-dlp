@@ -27,3 +27,4 @@
 - **Display & UI:** `Space Grotesk` (clean, technical, geometric)
 - **Body:** `IBM Plex Sans` (high legibility)
 - **Telemetry / URLs / Logs:** `JetBrains Mono` with `font-variant-numeric: tabular-nums`
+
