@@ -693,7 +693,7 @@ function runYtdlpDownload(job) {
   });
 }
 
-const STANDARD_FALLBACK_ERR_RE = /(ConnectionResetError|10054|TransportError|Unable to download webpage|HTTP Error 403|HTTP Error 429|JSONDecodeError|Failed to parse JSON|Unsupported URL|RemoteDisconnected|SSL|timed out)/i;
+const STANDARD_FALLBACK_ERR_RE = /(ConnectionResetError|10054|TransportError|Unable to download webpage|HTTP Error 403|HTTP Error 429|JSONDecodeError|Failed to parse JSON|Unsupported URL|No video formats found|Unable to extract|RemoteDisconnected|SSL|timed out)/i;
 
 async function runSmartStandardDownload(job) {
   const id = job.id;
